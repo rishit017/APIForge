@@ -28,14 +28,34 @@ import {
   Resize,
   useStored,
 } from './common'
+import { ProfileForm } from './Account'
 import { Rows, Tests, Code } from './Builder'
 export function Environment() {
-  const { envForm: e, setEnvForm, canEdit, setEnvironment, change, ask, notify, ws } = useForge()
+  const {
+    envForm: e,
+    setEnvForm,
+    canEdit,
+    setEnvironment,
+    change,
+    ask,
+    notify,
+    ws,
+    setEnvironmentDirty,
+    discard,
+  } = useForge()
   const [name, setName] = useState(e.name || '')
   const [variables, setVariables] = useState(e.variables || [])
   const [base] = useState(ws.revision)
   const [error, setError] = useState('')
-  const close = () => setEnvForm(null)
+  const modified = name !== (e.name || '') || JSON.stringify(variables) !== JSON.stringify(e.variables || [])
+  useEffect(() => {
+    setEnvironmentDirty(modified)
+  }, [modified])
+  const close = () => {
+    setEnvironmentDirty(false)
+    setEnvForm(null)
+  }
+  const cancel = () => discard(close, modified)
   async function submit(remove = false) {
     if (remove && !(await ask({ title: 'Delete environment?', submit: 'Delete', danger: true }))) return
     try {
@@ -48,7 +68,7 @@ export function Environment() {
     }
   }
   return (
-    <Modal title={e.id ? 'Edit environment' : 'New environment'} close={close} wide>
+    <Modal title={e.id ? 'Edit environment' : 'New environment'} close={cancel} wide>
       <Input
         label="Environment name"
         value={name}
@@ -72,7 +92,7 @@ export function Environment() {
               Delete
             </button>
           )}
-          <button className="btn ml-auto" onClick={close}>
+          <button className="btn ml-auto" onClick={cancel}>
             Cancel
           </button>
           <button className="btn primary" onClick={() => submit()}>
@@ -161,58 +181,26 @@ export function Members() {
   )
 }
 export function Preferences() {
-  const {
-    setModal,
-    ws,
-    user,
-    setUser,
-    notify,
-    ask,
-    change,
-    path,
-    loadList,
-    theme,
-    setTheme,
-    create,
-    discard,
-  } = useForge()
+  const { reconnect } = useForge()
+  const { setModal, ws, user, setUser, notify, ask, change, path, loadList, theme, setTheme, create } =
+    useForge()
   const [error, setError] = useState('')
   const close = () => setModal('')
-  async function profile(e) {
-    e.preventDefault()
-    try {
-      const values = Object.fromEntries(new FormData(e.target))
-      setUser((await api.patch('/auth/me', values)).data)
-      close()
-      if (values.password) location.reload()
-      notify('Profile saved')
-    } catch (err) {
-      setError(message(err))
-    }
-  }
   return (
     <Modal title="Settings" close={close}>
-      <form className="grid gap-3" onSubmit={profile}>
-        <Input label="Display name" name="name" defaultValue={user.name} required />
-        {!user.guest && (
-          <>
-            <p>{user.email}</p>
-            <details>
-              <summary>Change password</summary>
-              <Input type="password" name="current" label="Current password" />
-              <Input label="New password" type="password" name="password" minLength={8} />
-            </details>
-          </>
-        )}
-        {error && <p className="red">{error}</p>}
-        <button className="btn justify-self-start">Save profile</button>
-        <Select
-          label="Theme"
-          options={['dark', 'light']}
-          value={theme}
-          onChange={(e) => setTheme(e.target.value)}
-        />
-      </form>
+      <ProfileForm
+        {...{ user, setUser, theme, setTheme }}
+        onSave={(rotated) => {
+          if (rotated) reconnect()
+          notify('Profile saved')
+          close()
+        }}
+      />
+      {error && (
+        <p role="alert" className="red">
+          {error}
+        </p>
+      )}
       <h3 className="mt-5">{ws.name}</h3>
       <p>
         {ws.team ? 'Team' : 'Personal'} · {ws.role}
@@ -222,7 +210,7 @@ export function Preferences() {
           className="btn"
           onClick={() => {
             close()
-            discard(create)
+            create()
           }}
         >
           New workspace
@@ -303,7 +291,8 @@ function template(node, response) {
   const r = node.config
   const example = response
     ? 'Observed response structure with values withheld\n\n\x60\x60\x60json\n' +
-      JSON.stringify(shape(response.body), null, 2) + '\n\x60\x60\x60'
+      JSON.stringify(shape(response.body), null, 2) +
+      '\n\x60\x60\x60'
     : 'Unknown.'
   const list = (rows) =>
     rows
@@ -525,8 +514,12 @@ export function Assistant() {
         ))}
         <p className="my-4">
           {user.ai
-            ? 'Shares endpoint metadata and redacted JSON structure. Review generated content before use.'
-            : 'AI is off. Set OPENAI_API_KEY in the server .env and restart to enable it.'}
+            ? 'Shares endpoint metadata and redacted JSON structure with ' +
+              user.provider +
+              '. Review results before use.'
+            : 'AI is off. Configure the ' +
+              (user.provider || 'selected provider') +
+              ' model and key on the server, then restart.'}
         </p>
         {busy && (
           <button className="btn" onClick={() => control.current.abort()}>

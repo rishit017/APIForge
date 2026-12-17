@@ -4,11 +4,13 @@ import http from 'node:http'
 import mongoose from 'mongoose'
 import { once } from 'node:events'
 import { randomBytes } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
 import { io as client } from 'socket.io-client'
 import { localMongo } from '../scripts/mongo.js'
 import { draft, row, runTests } from '../shared/request.js'
 Object.assign(process.env, {
   NODE_ENV: 'development',
+  AI_PROVIDER: 'openai',
   OPENAI_API_KEY: '',
   JWT_SECRET: randomBytes(32).toString('hex'),
   ENCRYPTION_KEY: randomBytes(32).toString('hex'),
@@ -19,11 +21,20 @@ const { execute, publicIP, destination } = await import('../server/engine.js')
 const { context } = await import('../server/ai.js')
 const { server, io } = createApp()
 const echo = http.createServer(async (req, res) => {
+  if (req.url === '/bytes') return res.end(Buffer.from([0xff, 0xfa]))
+  if (req.url === '/zip') return res.writeHead(200, { 'Content-Encoding': 'gzip' }).end(gzipSync('decoded'))
+  if (req.url === '/compressed-limit')
+    return res.writeHead(200, { 'Content-Encoding': 'gzip' }).end(gzipSync('x'.repeat(2100000)))
+  if (req.url === '/next') return res.writeHead(303, { location: '/check' }).end()
   if (req.url === '/slow') return setTimeout(() => res.end('late'), 500)
   if (req.url === '/redirect') return res.writeHead(302, { location: 'http://localhost:9999/' }).end()
   if (req.url === '/large') return res.end('x'.repeat(2100000))
   let body = ''
   for await (const part of req) body += part
+  if (req.url.startsWith('/check'))
+    return res
+      .writeHead(200, { 'X-Method': req.method })
+      .end(JSON.stringify({ headers: req.headers, body, url: req.url }))
   res.writeHead(422, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify({ url: req.url, body, auth: req.headers.authorization }))
 })
@@ -104,6 +115,99 @@ test('request body encoding and structured assertions', async () => {
   )
   assert.ok(runTests(tests, r).every((t) => t.pass))
 })
+test('seven HTTP methods, auth modes, query, content, files and redirects reach the fixture', async () => {
+  const call = (opts) => execute(draft({ url: local + '/check', ...opts }))
+  for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']) {
+    const result = await call({ method, headers: [row('X-Client', 'forge')] })
+    assert.equal(result.headers['x-method'], method)
+    if (method === 'HEAD') assert.equal(result.body, '')
+    else assert.equal(JSON.parse(result.body).headers['x-client'], 'forge')
+  }
+  const inspect = async (opts) => JSON.parse((await call(opts)).body)
+  assert.equal(
+    (await inspect({ auth: { type: 'basic', username: 'a', password: 'b' } })).headers.authorization,
+    'Basic YTpi',
+  )
+  const key = { type: 'apikey', key: 'x-token', value: 'a b' }
+  assert.equal((await inspect({ auth: key })).headers['x-token'], 'a b')
+  assert.equal((await inspect({ auth: { ...key, in: 'query' } })).url, '/check?x-token=a+b')
+  const post = { method: 'POST', body: '{"ok":true}', bodyType: 'json' }
+  assert.equal((await inspect(post)).body, post.body)
+  assert.equal((await inspect({ ...post, bodyType: 'text', body: 'plain' })).body, 'plain')
+  const fields = [{ ...row('file', Buffer.from('sample').toString('base64')), file: 'sample.txt' }]
+  assert.match(
+    (await inspect({ ...post, bodyType: 'multipart', fields })).body,
+    /filename="sample.txt"[\s\S]*sample/,
+  )
+  const redirected = await call({ ...post, url: local + '/next' })
+  assert.equal(redirected.headers['x-method'], 'GET')
+  assert.equal(JSON.parse(redirected.body).body, '')
+  assert.equal((await call({ url: local + '/zip' })).body, 'decoded')
+  await assert.rejects(call({ url: local + '/compressed-limit' }), { status: 413 })
+  const binary = await call({ url: local + '/bytes' })
+  assert.ok(binary.binary)
+  assert.deepEqual(Buffer.from(binary.body, 'base64'), Buffer.from([0xff, 0xfa]))
+  await assert.rejects(call({ ...post, body: 'invalid' }), /Invalid JSON/)
+})
+
+test('dashboard, activity, private filtered history, origin checks and revisions', async () => {
+  const user = browser(),
+    outsider = browser()
+  await user.call('auth/guest', 'POST')
+  await outsider.call('auth/guest', 'POST')
+  const [{ id }] = await user.call('workspaces')
+  const path = 'workspaces/' + id
+  await outsider.call(path + '/overview', 'GET', undefined, 404)
+  await browser().call(path + '/execute', 'POST', { request: draft({ url: local }) }, 401)
+  for (const source of [{ Origin: 'https://example.invalid', 'X-APIForge': '1' }, {}]) {
+    const result = await fetch(base + '/api/' + path + '/change', {
+      method: 'POST',
+      headers: { Cookie: user.cookie, ...source },
+    })
+    assert.equal(result.status, 403)
+  }
+  const info = await user.call(path + '/overview')
+  const ws = await user.call(path)
+  assert.equal(info.requests, ws.nodes.filter((n) => n.kind === 'request').length)
+  assert.equal(
+    info.collections.reduce((a, b) => a + b.requests, 0),
+    info.requests,
+  )
+  assert.equal(info.executions, 0)
+  assert.doesNotMatch(JSON.stringify(info), /jsonplaceholder\.typicode\.com|base_url/)
+  const edit = {
+    resource: 'tree',
+    action: 'add',
+    kind: 'collection',
+    name: 'Demo',
+    base: info.revision,
+    summaryOnly: true,
+  }
+  const result = await user.call(path + '/change', 'POST', edit)
+  assert.equal(result.workspace, undefined)
+  await user.call(path + '/change', 'POST', edit, 409)
+  await user.call(path + '/execute', 'POST', {
+    request: draft({
+      name: 'Lookup [test]',
+      url: local + '/check',
+      auth: { type: 'bearer', token: 'secret-demo' },
+    }),
+  })
+  const after = await user.call(path + '/overview')
+  assert.equal(after.executions, 1)
+  assert.equal(after.activity[0].subject, 'Demo')
+  assert.equal(after.activity.length, info.activity.length + 1)
+  assert.doesNotMatch(JSON.stringify(after), /secret-demo|authorization/)
+  const rowId = after.recent[0]._id
+  const history = path + '/history'
+  assert.equal((await user.call(history + '?q=%5Btest%5D&status=2&method=GET&from=2020-01-01')).length, 1)
+  assert.equal((await user.call(history + '?until=2020-01-01')).length, 0)
+  await user.call(history + '?status=abc', 'GET', undefined, 400)
+  await outsider.call(history + '/' + rowId, 'GET', undefined, 404)
+  assert.doesNotMatch(JSON.stringify(await user.call(history + '/' + rowId)), /secret-demo/)
+  await user.call(history + '/' + rowId, 'DELETE', {}, 204)
+  assert.equal((await user.call(history)).length, 0)
+})
 test('sessions, invitation, socket isolation, revisions, encrypted variables, history and response persistence', async (t) => {
   const a = browser(),
     b = browser()
@@ -171,7 +275,7 @@ test('two clients receive invitation, edits, editing presence and immediate acce
   const path = 'workspaces/' + id
   const change = (agent, body) => agent.call(path + '/change', 'POST', body)
   const event = (socket, key) => once(socket, key, { signal: AbortSignal.timeout(4000) })
-  const [owner, editor] = [a,b].map(({cookie}) => {
+  const [owner, editor] = [a, b].map(({ cookie }) => {
     const socket = client(base, { extraHeaders: { Cookie: cookie }, transports: ['websocket'] })
     t.after(() => socket.disconnect())
     return socket
@@ -191,7 +295,12 @@ test('two clients receive invitation, edits, editing presence and immediate acce
   const folder = await change(b, { ...add, base: 1, name: 'Examples', kind: 'collection' })
   assert.equal((await updated)[0].user, person.id)
   const request = await change(b, {
-    ...add, base: 2, name: 'Lookup', kind: 'request', parent: folder.target, config: draft(),
+    ...add,
+    base: 2,
+    name: 'Lookup',
+    kind: 'request',
+    parent: folder.target,
+    config: draft(),
   })
   const editing = event(owner, 'presence')
   editor.emit('editing', request.target)
@@ -205,23 +314,49 @@ test('two clients receive invitation, edits, editing presence and immediate acce
   await b.call(path, 'GET', undefined, 404)
 })
 
-test('guest registration preserves the library and invalidates the earlier session', async () => {
+test('guest registration preserves the library and invalidates the earlier session and socket', async (t) => {
   const user = browser()
   const guest = await user.call('auth/guest', 'POST')
   const stale = browser()
   stale.cookie = user.cookie
   const [workspace] = await user.call('workspaces')
+  const connection = client(base, { extraHeaders: { Cookie: stale.cookie }, transports: ['websocket'] })
+  t.after(() => connection.disconnect())
+  await once(connection, 'connect', { signal: AbortSignal.timeout(4000) })
+  const ended = once(connection, 'disconnect', { signal: AbortSignal.timeout(4000) })
   const login = { name: 'Example', email: 'converted@example.org', password: 'temporary-pass' }
   const registered = await user.call('auth/register', 'POST', login)
+  assert.equal((await ended)[0], 'io server disconnect')
   assert.equal(registered.id, guest.id)
   assert.equal(registered.guest, false)
   await stale.call('workspaces', 'GET', undefined, 401)
   const workspaces = await user.call('workspaces')
   assert.equal(workspaces.length, 1)
   assert.equal(workspaces[0].id, workspace.id)
-  const updated = await user.call('auth/me', 'PATCH', {name: 'Updated'})
+  const updated = await user.call('auth/me', 'PATCH', { name: 'Updated' })
   assert.equal(updated.name, 'Updated')
   await user.call('auth/logout', 'POST', {}, 204)
   await user.call('auth/login', 'POST', login)
   assert.equal((await user.call('auth/me')).name, 'Updated')
+})
+
+test('password changes verify the current password and invalidate other browser sessions', async () => {
+  const a = browser(),
+    b = browser()
+  const login = { name: 'Developer', email: 'profile@example.net', password: 'temporary-password' }
+  await a.call('auth/register', 'POST', login)
+  await b.call('auth/login', 'POST', login)
+  const edit = { name: 'Updated', current: login.password, password: 'replacement-password' }
+  await a.call('auth/me', 'PATCH', { ...edit, current: 'invalid-password' }, 403)
+  assert.equal((await a.call('auth/me', 'PATCH', edit)).name, 'Updated')
+  await b.call('workspaces', 'GET', undefined, 401)
+  await b.call('auth/login', 'POST', login, 401)
+  const result = await b.call('auth/login', 'POST', { email: login.email, password: edit.password })
+  assert.equal(result.name, 'Updated')
+  assert.equal((await a.call('workspaces')).length, 1)
+  const changeEmail = { name: 'Updated', email: 'new-address@example.test' }
+  await a.call('auth/me', 'PATCH', changeEmail, 403)
+  await a.call('auth/me', 'PATCH', { ...changeEmail, current: edit.password })
+  await b.call('workspaces', 'GET', undefined, 401)
+  await b.call('auth/login', 'POST', { email: changeEmail.email, password: edit.password })
 })

@@ -4,4 +4,6 @@ import { createApp } from './app.js'
 
 await connect(process.env.MONGODB_URI)
 export const { server } = createApp()
-server.listen(port, '127.0.0.1', () => console.log('APIForge listening on http://127.0.0.1:' + port))
+const host =
+  process.env.NODE_ENV === 'production' && process.env.BIND_HOST === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1'
+server.listen(port, host, () => console.log('APIForge listening on ' + host + ':' + port))

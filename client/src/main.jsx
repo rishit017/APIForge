@@ -1,65 +1,26 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { BrowserRouter, Routes, Route, Navigate, Link, useNavigate } from 'react-router-dom'
+import {
+  createBrowserRouter,
+  RouterProvider,
+  Routes,
+  Route,
+  Navigate,
+  useLocation,
+  useNavigate,
+} from 'react-router-dom'
 import '@fontsource-variable/inter/index.css'
 import '@fontsource-variable/jetbrains-mono/index.css'
 import './styles.css'
-import { api, Brand, Input, Spinner, message, Loading, useStored } from './common'
-import { Workspace } from './Workspace'
+import './product.css'
+import './surfaces.css'
+import { api, Brand, message, Loading, useStored } from './common'
+import { PublicSite } from './PublicSite'
+import { Account } from './Account'
 
-function Account({ register, onLogin, user }) {
-  const [error, setError] = useState('')
-  const [pending, setPending] = useState(false)
-  const navigate = useNavigate()
-  async function submit(e) {
-    e.preventDefault()
-    setPending(true)
-    try {
-      const { data } = await api.post(
-        '/auth/' + (register ? 'register' : 'login'),
-        Object.fromEntries(new FormData(e.target)),
-      )
-      onLogin(data)
-      localStorage.removeItem('signedOut')
-      navigate('/')
-    } catch (err) {
-      setError(message(err))
-    } finally {
-      setPending(false)
-    }
-  }
-  return (
-    <main className="login">
-      <form onSubmit={submit}>
-        <Brand />
-        <h1>{register ? 'Create your account' : 'Sign in to APIForge'}</h1>
-        {user?.guest && register && <p>Keep your current workspace by registering here.</p>}
-        {register && <Input label="Name" name="name" autoComplete="name" required />}
-        <Input label="Email" type="email" name="email" autoComplete="email" required />
-        <Input
-          label="Password"
-          type="password"
-          minLength={8}
-          name="password"
-          autoComplete={register ? 'new-password' : 'current-password'}
-          required
-        />
-        {error && (
-          <p role="alert" className="red">
-            {error}
-          </p>
-        )}
-        <button className="btn primary" disabled={pending}>
-          {pending ? <Spinner /> : register ? 'Create account' : 'Sign in'}
-        </button>
-        <Link to={register ? '/login' : '/register'}>
-          {register ? 'Already registered? Sign in' : 'Create an account'}
-        </Link>
-        {user && <Link to="/">Return to workspace</Link>}
-      </form>
-    </main>
-  )
-}
+const Workspace = lazy(() => import('./Workspace').then((m) => ({ default: m.Workspace })))
+const Dashboard = lazy(() => import('./Dashboard'))
+
 function App() {
   const [user, setUser] = useState()
   const [error, setError] = useState('')
@@ -70,11 +31,7 @@ function App() {
   useEffect(() => {
     api
       .get('/auth/me')
-      .then(async ({ data }) => {
-        if (!data && import.meta.env.DEV && location.pathname === '/' && !localStorage.signedOut)
-          data = (await api.post('/auth/guest')).data
-        setUser(data)
-      })
+      .then(({ data }) => setUser(data))
       .catch((err) => setError(message(err)))
     const id = api.interceptors.response.use(
       (r) => r,
@@ -85,38 +42,63 @@ function App() {
     )
     return () => api.interceptors.response.eject(id)
   }, [])
-  if (error)
+  const location = useLocation()
+  const navigate = useNavigate()
+  useEffect(() => {
+    const pages = {
+      '': 'Build and test APIs',
+      app: 'Workspace',
+      docs: 'Documentation',
+      features: 'Features',
+      login: 'Sign in',
+      register: 'Create account',
+    }
+    document.title = (pages[location.pathname.split('/')[1]] || 'Page not found') + ' · APIForge'
+    document.querySelector('.site-scroll')?.scrollTo(0, 0)
+  }, [location.pathname])
+  async function logout() {
+    await api.post('/auth/logout')
+    await navigate('/', { replace: true, flushSync: true })
+    setUser(null)
+  }
+  if (error && !/^\/(?:features|docs(?:\/[^/]+)?)?\/?$/.test(location.pathname))
     return (
       <main className="login">
         <div>
           <Brand />
           <p>{error}</p>
-          <button className="btn" onClick={() => location.reload()}>
+          <button className="btn" onClick={() => window.location.reload()}>
             Retry
           </button>
         </div>
       </main>
     )
-  if (user === undefined) return <Loading />
+  if (user === undefined && !error) return <Loading />
+  const props = { user, setUser, theme, setTheme, logout }
+  const protect = (screen) =>
+    user ? screen : <Navigate to="/login" state={{ from: location.pathname + location.search }} replace />
+  const from = /^\/app(?:\/|$)/.test(location.state?.from) ? location.state.from : '/app'
+  const account = (register) =>
+    user && !user.guest ? (
+      <Navigate to={from} replace />
+    ) : (
+      <Account {...props} from={from} register={register} key={String(register)} />
+    )
   return (
-    <Routes>
-      <Route path="/login" element={<Account key="login" user={user} onLogin={setUser} />} />
-      <Route path="/register" element={<Account key="register" user={user} register onLogin={setUser} />} />
-      <Route
-        path="*"
-        element={
-          user ? (
-            <Workspace key={user.id} {...{ theme, setTheme, user, setUser }} />
-          ) : (
-            <Navigate to="/login" replace />
-          )
-        }
-      />
-    </Routes>
+    <Suspense fallback={<Loading />}>
+      <Routes>
+        <Route path="/login" element={account(false)} />
+        <Route path="/register" element={account(true)} />
+        <Route
+          path="/app/workspace/:workspaceId/:section?"
+          element={protect(<Workspace key={user?.id} {...props} />)}
+        />
+        <Route path="/app/:page?" element={protect(<Dashboard key={user?.id} {...props} />)} />
+        <Route path="*" element={<PublicSite {...props} />} />
+      </Routes>
+    </Suspense>
   )
 }
-createRoot(document.getElementById('root')).render(
-  <BrowserRouter>
-    <App />
-  </BrowserRouter>,
-)
+
+const router = createBrowserRouter([{ path: '*', element: <App /> }])
+createRoot(document.getElementById('root')).render(<RouterProvider router={router} />)

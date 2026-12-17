@@ -52,3 +52,10 @@ export function nameOf(value) {
   )
   return value.trim()
 }
+export function aiProvider() {
+  const provider = (env.AI_PROVIDER || 'openai').toLowerCase()
+  if (provider === 'gemini') return { name: 'Gemini', key: env.GEMINI_API_KEY, model: env.GEMINI_MODEL }
+  if (provider === 'openai')
+    return { name: 'OpenAI', key: env.OPENAI_API_KEY, model: env.OPENAI_MODEL || 'gpt-4.1-mini' }
+  return {}
+}

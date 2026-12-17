@@ -61,6 +61,7 @@ export async function createWorkspace(user, name, team, seed = false) {
     name: nameOf(name),
     team: team === true,
     members: [{ user: user.id, role: 'Owner' }],
+    activity: [{ actor: user.name, action: 'created the workspace', at: new Date() }],
   })
   if (seed) starter(ws)
   return ws.save()
@@ -72,7 +73,7 @@ export const summary = (ws, id) => ({
   role: ws.members.find((m) => m.user === id)?.role,
 })
 export async function snapshot(ws, id) {
-  const users = await User.find({ _id: { $in: ws.members.map((m) => m.user) } })
+  const users = await User.find({ _id: { $in: ws.members.map((m) => m.user) } }).select('name email guest')
   const members = ws.members.map((m) => {
     const user = users.find((u) => u.id === m.user)
     return { id: m.user, role: m.role, name: user?.name, email: user?.guest ? '' : user?.email }
@@ -207,6 +208,7 @@ export function updateEnvironment(ws, data) {
     check(typeof v.value === 'string' && v.value.length <= 8192, 'Variable value is too long.')
     const previous = existing?.variables.find((p) => p.key === v.key && p.sensitive)
     const sensitive = v.sensitive === true
+    if (sensitive && !v.stored) check(v.value.length, 'Enter a value for each sensitive variable.')
     if (v.stored && !v.value)
       check(previous && sensitive, 'Re-enter the secret after renaming or unmasking it.')
     const value = sensitive ? (v.stored && !v.value ? previous.value : seal(v.value)) : v.value

@@ -48,6 +48,7 @@ const workspace = new Schema(
     members: [member],
     nodes: [node],
     environments: [environment],
+    activity: [sub({ actor: String, action: String, subject: String, at: Date })],
   },
   { timestamps: true, optimisticConcurrency: true },
 )

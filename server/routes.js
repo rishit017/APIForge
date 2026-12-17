@@ -6,6 +6,7 @@ import { createWorkspace, summary, snapshot, updateEnvironment, updateTree, boun
 import { config, historyRequest, resolveRequest } from './validation.js'
 import { execute } from './engine.js'
 import { assistant } from './ai.js'
+import { overview, recordChange, historyFilter } from './overview.js'
 
 function cancellation(res) {
   const controller = new AbortController()
@@ -23,22 +24,34 @@ export function workspaceRouter(events) {
   router.use(authenticated)
   router.get('/', async (req, res) => {
     const all = await Workspace.find({ 'members.user': req.user.id })
-      .select('name team members')
+      .select('name team members updatedAt __v')
       .sort({ createdAt: 1 })
-    res.json(all.map((ws) => summary(ws, req.user.id)))
+    res.json(
+      all.map((ws) => ({
+        ...summary(ws, req.user.id),
+        updatedAt: ws.updatedAt,
+        revision: ws.__v,
+        members: ws.members.length,
+      })),
+    )
   })
   router.post('/', limit(20), async (req, res) => {
     const ws = await createWorkspace(req.user, req.body.name, req.body.team)
     res.status(201).json(summary(ws, req.user.id))
   })
   router.use('/:workspace', async (req, res, next) => {
-    req.ws = await Workspace.findOne({ _id: req.params.workspace, 'members.user': req.user.id })
+    const find = Workspace.findOne({ _id: req.params.workspace, 'members.user': req.user.id })
+    if (req.path === '/overview') find.select('-nodes.config -nodes.doc -environments.variables')
+    else if (/^\/(history|saved)(\/|$)/.test(req.path)) find.select('members')
+    else if (['/execute', '/ai'].includes(req.path)) find.select('members environments')
+    req.ws = await find
     check(req.ws, 'Workspace unavailable.', 404)
     req.member = req.ws.members.find((m) => m.user === req.user.id)
     req.scope = { workspace: req.ws.id, user: req.user.id }
     next()
   })
   router.get('/:w', async (req, res) => res.json(await snapshot(req.ws, req.user.id)))
+  router.get('/:w/overview', async (req, res) => res.json(await overview(req.ws, req.scope)))
   router.delete('/:w', async (req, res) => {
     owner(req)
     matchVersion(req)
@@ -52,9 +65,10 @@ export function workspaceRouter(events) {
     const { ws, user, body } = req
     check(req.member.role !== 'Viewer', 'Editors or owners only.', 403)
     matchVersion(req)
-    let target, removed, invited
+    let target, removed, invited, previous
     switch (body.resource) {
       case 'tree':
+        previous = ws.nodes.find((n) => n.id === body.id)
         target = updateTree(ws, body)
         break
       case 'environment':
@@ -72,6 +86,7 @@ export function workspaceRouter(events) {
         check(person, 'No registered user with that email.', 404)
         check(person.id !== user.id, 'The workspace owner cannot be changed.')
         const member = ws.members.find((m) => m.user === person.id)
+        previous = member
         if (body.remove) {
           check(member, 'Member not found.')
           removed = person.id
@@ -89,11 +104,13 @@ export function workspaceRouter(events) {
       default:
         check(false, 'Unknown change.')
     }
+    recordChange(ws, user, body, target, previous)
     bounds(ws)
     await ws.save()
     if (removed) events.revoke(ws.id, removed)
     if (invited) events.invited(invited)
     events.changed(ws, user, body.resource)
+    if (body.summaryOnly === true) return res.json({ target, revision: ws.__v })
     res.json({ workspace: await snapshot(ws, user.id), target })
   })
   router.post('/:w/execute', limit(60), async (req, res) => {
@@ -112,7 +129,12 @@ export function workspaceRouter(events) {
     res.json(response)
   })
   router.get('/:w/history', async (req, res) => {
-    res.json(await History.find(req.scope).sort({ createdAt: -1 }).limit(500))
+    res.json(await History.find(historyFilter(req.scope, req.query)).sort({ createdAt: -1 }).limit(500))
+  })
+  router.get('/:w/history/:id', async (req, res) => {
+    const record = await History.findOne({ ...req.scope, _id: req.params.id })
+    check(record, 'History entry unavailable.', 404)
+    res.json(record)
   })
   router.delete('/:w/history', async (req, res) => {
     await History.deleteMany(req.scope)

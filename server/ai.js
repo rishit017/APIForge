@@ -1,6 +1,6 @@
-import { check, open } from './config.js'
+import { check, open, aiProvider } from './config.js'
 import { assertions, sensitiveName, validTest } from '../shared/request.js'
-import { safeEndpoint } from './validation.js'
+import { safeEndpoint, requestSecrets } from './validation.js'
 import { shape } from '../shared/structure.js'
 
 const actions = {
@@ -71,7 +71,7 @@ export function context(req, res, ws) {
       : null,
   }
   let data = JSON.stringify(context)
-  const credentials = [...secrets, req.auth.token, req.auth.username, req.auth.password, req.auth.value]
+  const credentials = [...secrets, ...requestSecrets(req)]
   for (const secret of new Set(credentials.filter(Boolean))) {
     data = data.replaceAll(JSON.stringify(secret).slice(1, -1), '\0')
   }
@@ -79,14 +79,13 @@ export function context(req, res, ws) {
 }
 export async function assistant(action, req, res, ws, signal) {
   check(Object.hasOwn(actions, action), 'Invalid assistant action.')
-  check(
-    process.env.OPENAI_API_KEY,
-    'AI is disabled. Configure OPENAI_API_KEY on the server and restart it.',
-    503,
-  )
+  const { name, key, model } = aiProvider()
+  check(key && model, 'AI is disabled. Configure a server provider, model and API key.', 503)
+  const gemini = name === 'Gemini'
+  check(!gemini || /^[A-Za-z0-9._-]+$/.test(model), 'Check GEMINI_MODEL.', 503)
   const tests = action === 'tests'
   const payload = {
-    model: process.env.OPENAI_MODEL || 'gpt-4.1-mini',
+    model,
     store: false,
     max_output_tokens: 2200,
     instructions:
@@ -104,31 +103,62 @@ export async function assistant(action, req, res, ws, signal) {
   }
   let output
   try {
-    const result = await fetch('https://api.openai.com/v1/responses', {
+    const url = gemini
+      ? 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent'
+      : 'https://api.openai.com/v1/responses'
+    const body = gemini
+      ? {
+          systemInstruction: { parts: [{ text: payload.instructions }] },
+          contents: [{ role: 'user', parts: [{ text: payload.input }] }],
+          generationConfig: {
+            maxOutputTokens: 4096,
+            ...(tests ? { responseMimeType: 'application/json', responseJsonSchema: testSchema } : {}),
+          },
+        }
+      : payload
+    const result = await fetch(url, {
+      redirect: 'error',
       method: 'POST',
-      headers: { Authorization: 'Bearer ' + process.env.OPENAI_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      headers: {
+        ...(gemini ? { 'x-goog-api-key': key } : { Authorization: 'Bearer ' + key }),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
       signal: AbortSignal.any([signal, AbortSignal.timeout(50000)]),
     })
     check(
       result.ok,
-      result.status === 429
-        ? 'OpenAI quota or rate limit reached.'
-        : 'AI request failed. Check the configured key and model.',
+      [401, 403].includes(result.status)
+        ? name + ' rejected the configured API key.'
+        : result.status === 429
+          ? name + ' quota or rate limit reached.'
+          : 'AI request failed. Check the configured key and model.',
       502,
     )
     const json = await result.json()
-    check(json.status === 'completed', 'The AI response was incomplete. Try a smaller example.', 502)
-    output = json.output
-      .flatMap((o) => o.content || [])
-      .filter((c) => c.type === 'output_text')
-      .map((c) => c.text)
-      .join('')
+    if (gemini) {
+      const first = json.candidates?.[0]
+      check(first?.finishReason === 'STOP', 'No complete response from Gemini.', 502)
+      output = first.content.parts
+        .filter((part) => !part.thought)
+        .map((part) => part.text)
+        .join('')
+    } else {
+      check(json.status === 'completed', 'The AI response was incomplete. Try a smaller example.', 502)
+      output = json.output
+        .flatMap((o) => o.content || [])
+        .filter((c) => c.type === 'output_text')
+        .map((c) => c.text)
+        .join('')
+    }
     check(output && output.length < 50000, 'No usable AI output. Try again.', 502)
     if (!tests) return { text: output }
     const parsed = JSON.parse(output)
     check(
-      Array.isArray(parsed.tests) && parsed.tests.length <= 20 && parsed.tests.every(validTest),
+      Array.isArray(parsed.tests) &&
+        parsed.tests.length > 0 &&
+        parsed.tests.length <= 20 &&
+        parsed.tests.every(validTest),
       'Generated tests did not pass validation.',
       502,
     )

@@ -24,7 +24,7 @@ import {
 } from 'lucide-react'
 import { methods, draft } from '../../shared/request'
 import { api, useForge, useStored, Icon, Method, download } from './common'
-import { importPostman, exportPostman } from './transfer'
+import { readCollection, exportPostman } from './transfer'
 import { trail } from './tree'
 
 export function Sidebar({ width }) {
@@ -58,8 +58,7 @@ export function Sidebar({ width }) {
     try {
       const f = input.files[0]
       if (!f) return
-      if (f.size > 5000000) throw Error('Import files under 5 MB.')
-      const entries = importPostman(JSON.parse(await f.text()))
+      const entries = await readCollection(f)
       if (await tree({ action: 'import', entries })) notify('Imported ' + entries.length + ' items')
     } catch (err) {
       fail(err)
@@ -328,20 +327,50 @@ function Records({ query }) {
   const [records, setRecords] = useState([])
   const [method, setMethod] = useState('All')
   const [status, setStatus] = useState('')
+  const [date, setDate] = useState('')
+  const [pending, setPending] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const saved = panel === 'Saved responses'
   const url = path + (saved ? '/saved' : '/history')
   useEffect(() => {
-    api
-      .get(url)
-      .then((r) => setRecords(r.data))
-      .catch(fail)
-  }, [url, refresh])
+    const task = new AbortController()
+    setPending(true)
+    setLoadError('')
+    const timer = setTimeout(
+      () => {
+        const params = saved ? {} : { method: method === 'All' ? undefined : method, status, q: query }
+        if (date && !saved) {
+          const start = new Date(date + 'T00:00:00')
+          params.from = start.toISOString()
+          start.setDate(start.getDate() + 1)
+          params.until = start.toISOString()
+        }
+        api
+          .get(url, { params, signal: task.signal })
+          .then(({ data }) => setRecords(data))
+          .catch((err) => {
+            if (!task.signal.aborted) setLoadError(err.response?.data?.error || 'Unable to load records.')
+          })
+          .finally(() => {
+            if (!task.signal.aborted) setPending(false)
+          })
+      },
+      query ? 180 : 0,
+    )
+    return () => {
+      clearTimeout(timer)
+      task.abort()
+    }
+  }, [url, refresh, method, status, date, query, saved])
   async function modify(r, rename = false) {
     const result = await ask(
       rename
         ? { title: 'Rename response', fields: [{ name: 'name', label: 'Name', defaultValue: r.name }] }
         : {
             title: r ? 'Delete record?' : 'Clear request history?',
+            text: r
+              ? 'This permanently removes the selected record.'
+              : 'This removes all your history in this workspace, including entries hidden by the current filters.',
             submit: r ? 'Delete' : 'Clear history',
             danger: true,
           },
@@ -375,12 +404,14 @@ function Records({ query }) {
       fail(err)
     }
   }
-  const filtered = records.filter(
-    (r) =>
-      (method === 'All' || r.method === method) &&
-      String(r.status).startsWith(status) &&
-      [r.name, r.url].join(' ').toLowerCase().includes(query.toLowerCase()),
-  )
+  const filtered = !saved
+    ? records
+    : records.filter(
+        (r) =>
+          (method === 'All' || r.method === method) &&
+          String(r.status).startsWith(status) &&
+          [r.name, r.url].join(' ').toLowerCase().includes(query.toLowerCase()),
+      )
   return (
     <>
       <div className="flex items-center gap-2 p-2">
@@ -394,36 +425,58 @@ function Records({ query }) {
           placeholder="Status"
           aria-label="Status filter"
           value={status}
-          onChange={(e) => setStatus(e.target.value)}
+          inputMode="numeric"
+          maxLength={3}
+          onChange={(e) => setStatus(e.target.value.replace(/\D/g, ''))}
         />
         {!saved && <Icon icon={Trash2} label="Clear history" onClick={() => modify()} />}
       </div>
-      {filtered.map((r) => (
-        <div className="record flex items-center" key={r._id}>
-          <button className="flex-1 min-w-0 text-left" onClick={() => open(r)}>
-            <div className="flex gap-2 items-center">
-              <Method value={r.method} />
-              <span className="truncate">{r.name || r.url}</span>
-            </div>
-            <small>
-              {r.status} · {saved ? '' : r.duration + ' ms · '}
-              {new Date(r.createdAt).toLocaleString()}
-            </small>
-          </button>
-          <Icon
-            icon={Ellipsis}
-            label="Record actions"
-            onClick={(e) =>
-              popup(e, [
-                saved && ['Compare', () => open(r, true), GitCompare],
-                saved && ['Rename', () => modify(r, true), Pencil],
-                ['Delete', () => modify(r), Trash2],
-              ])
-            }
+      {!saved && (
+        <div className="px-2 pb-2 flex items-center gap-2">
+          <input
+            type="date"
+            aria-label="Execution date"
+            value={date}
+            onChange={(e) => setDate(e.target.value)}
+            className="w-full"
           />
+          {date && <button onClick={() => setDate('')}>Reset</button>}
         </div>
-      ))}
-      {!filtered.length && (
+      )}
+      {pending ? (
+        <p className="empty-small">Loading…</p>
+      ) : loadError ? (
+        <button className="empty-small" onClick={() => setRefresh((i) => i + 1)}>
+          {loadError} Retry
+        </button>
+      ) : (
+        filtered.map((r) => (
+          <div className="record flex items-center" key={r._id}>
+            <button className="flex-1 min-w-0 text-left" onClick={() => open(r)}>
+              <div className="flex gap-2 items-center">
+                <Method value={r.method} />
+                <span className="truncate">{r.name || r.url}</span>
+              </div>
+              <small>
+                {r.status} · {saved ? '' : r.duration + ' ms · '}
+                {new Date(r.createdAt).toLocaleString()}
+              </small>
+            </button>
+            <Icon
+              icon={Ellipsis}
+              label="Record actions"
+              onClick={(e) =>
+                popup(e, [
+                  saved && ['Compare', () => open(r, true), GitCompare],
+                  saved && ['Rename', () => modify(r, true), Pencil],
+                  ['Delete', () => modify(r), Trash2],
+                ])
+              }
+            />
+          </div>
+        ))
+      )}
+      {!pending && !loadError && !filtered.length && (
         <p className="empty-small">{saved ? 'No saved responses.' : 'No requests found.'}</p>
       )}
     </>

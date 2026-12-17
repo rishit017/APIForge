@@ -44,7 +44,7 @@ export default function Editor({
   const host = useRef(),
     instance = useRef(),
     handler = useRef()
-  const { theme } = useForge()
+  const { theme, user } = useForge()
   handler.current = onChange
   useEffect(() => {
     const options = {
@@ -54,9 +54,9 @@ export default function Editor({
       minimap: { enabled: false },
       lineNumbersMinChars: 3,
       scrollBeyondLastLine: false,
-      wordWrap: 'on',
+      wordWrap: localStorage.getItem('wrap:' + user.id) === 'false' ? 'off' : 'on',
       fontFamily: 'JetBrains Mono Variable,monospace',
-      fontSize: 12,
+      fontSize: Number(localStorage.getItem('font:' + user.id)) || 12,
       lineHeight: 21,
       padding: { top: 10 },
       renderLineHighlight: 'none',

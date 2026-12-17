@@ -5,6 +5,7 @@ import { draft, row, validTest, missingVars } from '../shared/request.js'
 import { parseCurl, asCurl, importPostman, exportPostman } from '../client/src/transfer.js'
 Object.assign(process.env, {
   NODE_ENV: 'test',
+  AI_PROVIDER: 'openai',
   JWT_SECRET: randomBytes(48).toString('hex'),
   ENCRYPTION_KEY: randomBytes(32).toString('hex'),
 })
@@ -27,6 +28,21 @@ test('history retains ordinary hosts and numeric pagination only', () => {
   assert.equal(r.url, 'https://jsonplaceholder.typicode.com/users')
   assert.equal(r.params[0].value, '2')
   assert.doesNotMatch(JSON.stringify(r), /token|secret|user@example|hidden/)
+})
+test('history strips repeated credentials from paths, labels and copied numeric values', () => {
+  const template = historyRequest(
+    draft({
+      name: 'Lookup inline-login form-value inline-bearer query-value',
+      url: 'https://example.org/users/inline-password/inline-bearer/api_key/path-value?token=query-value',
+      auth: { type: 'basic', username: 'inline-login', password: 'inline-password' },
+      params: [row('limit', '123456'), row('access_key', '123456'), row('project', '{{project}}')],
+      headers: [row('Authorization', 'Bearer inline-bearer')],
+      fields: [row('password', 'form-value')],
+    }),
+  )
+  assert.doesNotMatch(JSON.stringify(template), /inline-|123456|form-value|path-value|query-value/)
+  assert.equal(template.params[1].value, '{{project}}')
+  assert.equal(template.auth.type, 'none')
 })
 test('Postman import, nested duplication and safe export preserve hierarchy', () => {
   const ws = new Workspace()
@@ -133,4 +149,68 @@ test('declarative validation rejects unknown operators and invalid outputs', asy
 test('local exceptions are unavailable outside development', async () => {
   process.env.LOCAL_TEST_PORT = '8888'
   await assert.rejects(destination(new URL('http://127.0.0.1:8888')), /blocked/)
+})
+test('mock OpenAI tests, explanations and documentation use sanitized context and surface errors', async (t) => {
+  process.env.OPENAI_API_KEY = 'test-only'
+  let output = JSON.stringify({ tests: [{ kind: 'status', path: '', value: '200' }] })
+  let status = 200
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.doesNotMatch(options.body, /private-demo/)
+    return Response.json(
+      { status: 'completed', output: [{ content: [{ type: 'output_text', text: output }] }] },
+      { status },
+    )
+  })
+  const call = (action) =>
+    assistant(
+      action,
+      draft({ name: 'private-demo', headers: [row('Authorization', 'Bearer private-demo')] }),
+      { status: 200, body: '{}' },
+      new Workspace(),
+      new AbortController().signal,
+    )
+  assert.equal((await call('tests')).tests[0].kind, 'status')
+  for (const action of ['explain', 'docs']) {
+    output = 'Example ' + action
+    assert.equal((await call(action)).text, output)
+  }
+  status = 429
+  await assert.rejects(call('tests'), /quota/)
+  status = 401
+  await assert.rejects(call('docs'), /rejected/)
+})
+test('Gemini is opt-in, shares assertion validation and never retries with OpenAI', async (t) => {
+  process.env.AI_PROVIDER = 'gemini'
+  process.env.GEMINI_API_KEY = 'fixture'
+  process.env.GEMINI_MODEL = 'fixture-model'
+  t.after(() => {
+    process.env.AI_PROVIDER = 'openai'
+  })
+  let status = 200
+  const mock = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(new URL(url).host, 'generativelanguage.googleapis.com')
+    assert.equal(options.headers['x-goog-api-key'], 'fixture')
+    assert.ok(JSON.parse(options.body).generationConfig.responseJsonSchema)
+    return Response.json(
+      {
+        candidates: [
+          {
+            finishReason: 'STOP',
+            content: {
+              parts: [{ text: JSON.stringify({ tests: [{ kind: 'status', path: '', value: '200' }] }) }],
+            },
+          },
+        ],
+      },
+      { status },
+    )
+  })
+  const call = () => assistant('tests', draft(), null, new Workspace(), new AbortController().signal)
+  assert.equal((await call()).tests[0].value, '200')
+  status = 429
+  await assert.rejects(call(), /quota/)
+  assert.equal(mock.mock.calls.length, 2)
+  delete process.env.GEMINI_API_KEY
+  await assert.rejects(call(), /disabled/)
+  assert.equal(mock.mock.calls.length, 2)
 })

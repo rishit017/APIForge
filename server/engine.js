@@ -1,4 +1,7 @@
 import { lookup } from 'node:dns/promises'
+import { isUtf8 } from 'node:buffer'
+import { gunzip, brotliDecompress, inflate } from 'node:zlib'
+import { promisify } from 'node:util'
 import http from 'node:http'
 import https from 'node:https'
 import ipaddr from 'ipaddr.js'
@@ -7,6 +10,11 @@ import { runTests } from '../shared/request.js'
 
 const MAX_BODY = 1024 * 1024
 const MAX_RESPONSE = 2 * MAX_BODY
+const decompress = new Map([
+  ['gzip', promisify(gunzip)],
+  ['br', promisify(brotliDecompress)],
+  ['deflate', promisify(inflate)],
+])
 const forbidden =
   /^(?:host|content-length|transfer-encoding|connection|keep-alive|upgrade|expect|trailer|te|via|forwarded|proxy-.*|x-forwarded-.*|accept-encoding)$/i
 const enabled = (rows) => rows.filter((r) => r.enabled && r.key)
@@ -93,7 +101,10 @@ async function prepare(r) {
   for (const pair of enabled(r.headers)) header(headers, pair.key, pair.value)
   headers['user-agent'] ??= 'APIForge/1.0'
   const auth = r.auth
-  if (auth.type === 'bearer') header(headers, 'authorization', 'Bearer ' + auth.token)
+  if (auth.type === 'bearer') {
+    check(auth.token?.trim(), 'Provide a Bearer token or choose No Authentication.')
+    header(headers, 'authorization', 'Bearer ' + auth.token)
+  }
   if (auth.type === 'basic')
     header(
       headers,
@@ -101,7 +112,7 @@ async function prepare(r) {
       'Basic ' + Buffer.from(auth.username + ':' + auth.password).toString('base64'),
     )
   if (auth.type === 'apikey') {
-    check(auth.key, 'Provide an API key name.')
+    check(auth.key && auth.value, 'Provide an API key name and value.')
     if (auth.in === 'query') url.searchParams.set(auth.key, auth.value)
     else header(headers, auth.key, auth.value)
   }
@@ -168,11 +179,25 @@ async function oneHop(url, method, headers, body, signal) {
             res.destroy()
           } else chunks.push(chunk)
         })
-        res.on('end', () => {
-          const bytes = Buffer.concat(chunks)
+        res.on('end', async () => {
+          let bytes = Buffer.concat(chunks)
+          const encoding = res.headers['content-encoding']?.toLowerCase()
+          const decode = decompress.get(encoding)
+          if (decode && size) {
+            try {
+              bytes = await decode(bytes, { maxOutputLength: MAX_RESPONSE })
+            } catch (err) {
+              const oversized = err.code === 'ERR_BUFFER_TOO_LARGE'
+              return reject(
+                Object.assign(
+                  new Error(oversized ? 'Decoded response exceeds 2 MiB.' : 'Invalid compressed response.'),
+                  { expose: true, status: oversized ? 413 : 502 },
+                ),
+              )
+            }
+          }
           const binary =
-            bytes.includes(0) ||
-            !!(res.headers['content-encoding'] && res.headers['content-encoding'] !== 'identity')
+            bytes.includes(0) || !isUtf8(bytes) || !!(encoding && encoding !== 'identity' && !decode)
           resolve({
             status: res.statusCode,
             statusText: res.statusMessage,

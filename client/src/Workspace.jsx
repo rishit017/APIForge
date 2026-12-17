@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { io } from 'socket.io-client'
-import { useNavigate } from 'react-router-dom'
+import { Link, Navigate, useParams, useBlocker, useLocation, useNavigate } from 'react-router-dom'
 import {
   Boxes,
+  LayoutDashboard,
   History,
   Layers,
   Bookmark,
@@ -30,10 +31,7 @@ import {
   Forge,
   Icon,
   Loading,
-  Menu,
   Modal,
-  Prompt,
-  Toast,
   Brand,
   Resize,
   initials,
@@ -43,6 +41,7 @@ import {
   useStored,
   Method,
 } from './common'
+import { useFeedback, newWorkspace } from './feedback'
 import { Sidebar } from './Sidebar'
 import { Builder } from './Builder'
 import { Assistant, Documentation, Environment, Members, Preferences } from './Panels'
@@ -68,56 +67,59 @@ const tabFor = (node, request = draft(), response = null) => ({
   view: 'Body',
 })
 const field = (label, defaultValue = '') => ({ name: 'name', label, defaultValue })
-export function Workspace({ user, setUser, theme, setTheme }) {
+const panels = {
+  collections: 'Collections',
+  history: 'History',
+  environments: 'Environments',
+  responses: 'Saved responses',
+  documentation: 'Documentation',
+  team: 'Team members',
+}
+export function Workspace({ user, setUser, theme, setTheme, logout: signOut }) {
+  const { workspaceId: current, section } = useParams()
+  const navigate = useNavigate()
   const [list, setList] = useState([])
-  const [current, setCurrent] = useStored('workspace:' + user.id, null)
   const [ws, setWs] = useState(null)
   const [ready, setReady] = useState(false)
   const [issue, setIssue] = useState('')
-  const [notice, setNotice] = useState()
-  const [prompt, setPrompt] = useState()
-  const [menu, setMenu] = useState()
+  const { ask, popup, notify, fail, overlays } = useFeedback()
   const [modal, setModal] = useState('')
-  const toastTimer = useRef()
-  const notify = (text, error = false) => {
-    setNotice({ text, error })
-    clearTimeout(toastTimer.current)
-    toastTimer.current = setTimeout(() => setNotice(null), 3400)
-  }
-  const fail = (err) => notify(message(err), true)
-  const ask = (spec) => new Promise((resolve) => setPrompt({ ...spec, resolve }))
-  const popup = (e, items) => {
-    e.preventDefault()
-    e.stopPropagation()
-    const rect = e.currentTarget.getBoundingClientRect()
-    setMenu({
-      x: e.type === 'contextmenu' ? e.clientX : rect.left,
-      y: e.type === 'contextmenu' ? e.clientY : rect.bottom + 5,
-      items,
-    })
-  }
+  const listVersion = useRef(0)
   async function loadList(preferred = current) {
+    const version = ++listVersion.current
     try {
       const { data } = await api.get('/workspaces')
+      if (version !== listVersion.current) return
       setList(data)
-      const id = data.find((w) => w.id === preferred)?.id || data[0]?.id
-      if (id !== current || !id) setWs(null)
-      setCurrent(id || null)
+      if (!preferred || !data.some((w) => w.id === preferred)) {
+        setWs(null)
+        navigate('/app', { replace: true })
+        return
+      }
+      if (preferred !== current) navigate('/app/workspace/' + preferred)
       setReady(true)
     } catch (err) {
-      setIssue(message(err))
+      if (version === listVersion.current) setIssue(message(err))
     }
   }
   useEffect(() => {
+    setModal('')
+    setIssue('')
     loadList()
-  }, [])
+    return () => {
+      listVersion.current++
+    }
+  }, [current])
   useEffect(() => {
     if (!ready || !current) return
     let active = true
     api
       .get('/workspaces/' + current)
       .then((r) => {
-        if (active) setWs(r.data)
+        if (active) {
+          localStorage.setItem('workspace:' + user.id, JSON.stringify(current))
+          setWs(r.data)
+        }
       })
       .catch((err) => {
         if (active) setIssue(message(err))
@@ -127,24 +129,16 @@ export function Workspace({ user, setUser, theme, setTheme }) {
     }
   }, [ready, current])
   async function create() {
-    const data = await ask({
-      title: 'New workspace',
-      fields: [field('Workspace name'), { label: 'Type', name: 'type', options: ['Personal', 'Team'] }],
-      submit: 'Create',
-    })
-    if (!data) return
     try {
-      const res = await api.post('/workspaces', { ...data, team: data.type === 'Team' })
-      await loadList(res.data.id)
+      const workspace = await newWorkspace(ask)
+      if (workspace) await loadList(workspace.id)
     } catch (err) {
       fail(err)
     }
   }
   const logout = async () => {
     try {
-      await api.post('/auth/logout')
-      localStorage.signedOut = '1'
-      setUser(null)
+      await signOut()
     } catch (err) {
       fail(err)
     }
@@ -167,6 +161,7 @@ export function Workspace({ user, setUser, theme, setTheme }) {
     setModal,
     logout,
   }
+  if (section && !Object.hasOwn(panels, section)) return <Navigate to={'/app/workspace/' + current} replace />
   return (
     <>
       {issue ? (
@@ -176,19 +171,9 @@ export function Workspace({ user, setUser, theme, setTheme }) {
             <button className="btn" onClick={() => location.reload()}>
               Retry
             </button>
-          </div>
-        </main>
-      ) : ready && !current ? (
-        <main className="login">
-          <div>
-            <Brand />
-            <h2>No workspaces yet</h2>
-            <button className="btn primary" onClick={create}>
-              Create workspace
-            </button>
-            <button className="btn" onClick={logout}>
-              Sign out
-            </button>
+            <Link className="btn" to="/app">
+              Dashboard
+            </Link>
           </div>
         </main>
       ) : !ws || ws.id !== current ? (
@@ -196,17 +181,7 @@ export function Workspace({ user, setUser, theme, setTheme }) {
       ) : (
         <Desktop key={ws.id} {...common} />
       )}
-      {menu && <Menu menu={menu} close={() => setMenu(null)} />}
-      {prompt && (
-        <Prompt
-          spec={prompt}
-          close={(answer) => {
-            prompt.resolve(answer)
-            setPrompt(null)
-          }}
-        />
-      )}
-      <Toast notice={notice} />
+      {overlays}
     </>
   )
 }
@@ -214,7 +189,10 @@ function Desktop(props) {
   const { user, ws, setWs, loadList, fail, notify, ask, modal, setModal } = props
   const path = '/workspaces/' + ws.id
   const canEdit = ws.role !== 'Viewer'
-  const [panel, setPanel] = useState('Collections')
+  const { section } = useParams()
+  const location = useLocation()
+  const basePath = '/app/workspace/' + ws.id
+  const [panel, setPanel] = useState(panels[section] || 'Collections')
   const [filter, setFilter] = useState('')
   const [desktopCollapsed, setDesktopCollapsed] = useStored('collapsed:desktop', false)
   const [mobileCollapsed, setMobileCollapsed] = useState(true)
@@ -228,11 +206,25 @@ function Desktop(props) {
   const setCollapsed = narrow ? setMobileCollapsed : setDesktopCollapsed
   const [width, setWidth] = useStored('treeWidth', 272)
   const [ai, setAi] = useState(false)
-  const [doc, setDoc] = useState(null)
+  const [doc, setDocument] = useState(null)
+  // A confirmed close can navigate before React commits the new dirty state.
+  const leaving = useRef(false)
+  function setDoc(id) {
+    setDocument(id)
+    if (!id && section === 'documentation') {
+      leaving.current = true
+      try {
+        navigate(basePath)
+      } finally {
+        leaving.current = false
+      }
+    }
+  }
   const [docDirty, setDocDirty] = useState(false)
   const [docDraft, setDocDraft] = useState(null)
   const [environment, setEnvironment] = useStored('env:' + ws.id, ws.environments[0]?.id || '')
   const [envForm, setEnvForm] = useState(null)
+  const [environmentDirty, setEnvironmentDirty] = useState(false)
   const [tabs, setTabs] = useState(() => {
     const requests = ws.nodes.filter((n) => n.kind === 'request')
     const saved = JSON.parse(localStorage.getItem('open:' + ws.id) || 'null')
@@ -256,7 +248,72 @@ function Desktop(props) {
   const update = (data, key = tab.key) =>
     setTabs((ts) => ts.map((t) => (t.key === key ? { ...t, ...data } : t)))
   const edit = (data) => update({ request: { ...request, ...data }, dirty: true })
-  const dirty = tabs.some((t) => t.dirty) || docDirty
+  const dirty = tabs.some((t) => t.dirty) || docDirty || environmentDirty
+  const blocking = useBlocker(({ nextLocation }) => {
+    if (leaving.current) return false
+    const same = nextLocation.pathname === basePath || nextLocation.pathname.startsWith(basePath + '/')
+    return same ? (docDirty || environmentDirty) && nextLocation.pathname !== location.pathname : dirty
+  })
+  const running = useRef(new Set())
+  useEffect(
+    () => () => {
+      for (const task of running.current) task.abort()
+    },
+    [],
+  )
+  const openFromDashboard = useRef(false)
+  useEffect(() => {
+    const next = panels[section] || 'Collections'
+    setPanel(next)
+    const item = ws.nodes.find((node) => node.id === location.state?.focusNode)
+    setFilter(item?.name || '')
+    setModal(section === 'team' ? 'members' : '')
+    setEnvForm(null)
+    setEnvironmentDirty(false)
+    if (section) setCollapsed(false)
+    if (section === 'documentation')
+      setDocument((previous) => previous || tab.id || ws.nodes.find((n) => n.kind === 'request')?.id)
+    else {
+      setDocument(null)
+      setDocDirty(false)
+    }
+  }, [section])
+  useEffect(() => {
+    if (openFromDashboard.current) return
+    openFromDashboard.current = true
+    const entry = location.state
+    if (!entry) return
+    if (entry.newRequest && (tab.id || tab.request.url)) activate()
+    if (entry.sample) {
+      const node = ws.nodes.find((n) => n.kind === 'request' && n.name === 'List users')
+      if (node) activate(node)
+    }
+    if (entry.saved && /^[a-f0-9-]{36}$/.test(entry.saved)) {
+      api
+        .get(path + '/saved/' + entry.saved)
+        .then(({ data }) => activate(null, data.request, data.response))
+        .catch(fail)
+    }
+    if (entry.environment) {
+      const item = ws.environments.find((e) => e.id === entry.environment)
+      if (item) setEnvForm(item)
+    }
+    if (entry.newEnvironment && canEdit) setEnvForm({})
+    if (entry.collection) {
+      const collection = ws.nodes.find((n) => n.id === entry.collection && n.kind === 'collection')
+      if (collection) {
+        setFilter(collection.name)
+        setCollapsed(false)
+      }
+    }
+    if (entry.history && /^[a-f0-9-]{36}$/.test(entry.history)) {
+      api
+        .get(path + '/history/' + entry.history)
+        .then(({ data }) => activate(null, data.request))
+        .catch(fail)
+    }
+    navigate(location.pathname, { replace: true, state: null })
+  }, [])
   function apply(next) {
     setWs((current) => (current?.id === next.id && next.revision >= current.revision ? next : current))
   }
@@ -327,10 +384,6 @@ function Desktop(props) {
       }
     }
     const shortcut = (e) => {
-      if (e.key === 'Escape') {
-        setModal('')
-        return
-      }
       if (!(e.ctrlKey || e.metaKey) || document.querySelector('dialog[open]')) return
       if (e.key.toLowerCase() === 'k') {
         e.preventDefault()
@@ -364,6 +417,29 @@ function Desktop(props) {
       }))
     )
       action()
+  }
+  async function confirmLogout() {
+    if (
+      (user.guest || dirty) &&
+      !(await ask({
+        title: 'Sign out of APIForge?',
+        text: [
+          user.guest && 'Register first to keep access to your guest workspace.',
+          dirty && 'Unsaved edits will be lost.',
+        ]
+          .filter(Boolean)
+          .join(' '),
+        submit: 'Sign out',
+        danger: true,
+      }))
+    )
+      return
+    leaving.current = true
+    try {
+      await props.logout()
+    } finally {
+      leaving.current = false
+    }
   }
   async function change(resource, data) {
     try {
@@ -455,11 +531,19 @@ function Desktop(props) {
     }
     if (result) {
       const n = result.workspace.nodes.find((n) => n.id === result.target)
-      setTabs((current) => current.map((t) => {
-        if (t.key !== tab.key) return t
-        const changed = t.request !== request && t.dirty
-        return { ...t, id: n.id, request: changed ? t.request : n.config, revision: n.revision, dirty: changed }
-      }))
+      setTabs((current) =>
+        current.map((t) => {
+          if (t.key !== tab.key) return t
+          const changed = t.request !== request && t.dirty
+          return {
+            ...t,
+            id: n.id,
+            request: changed ? t.request : n.config,
+            revision: n.revision,
+            dirty: changed,
+          }
+        }),
+      )
       notify('Request saved')
     }
   }
@@ -468,6 +552,7 @@ function Desktop(props) {
     if (missing.length) return notify('Resolve ' + missing.join(', ') + ' before sending.', true)
     if (!request.url.trim()) return notify('Enter a request URL.', true)
     const controller = new AbortController()
+    running.current.add(controller)
     update({ controller, error: '', response: null, view: 'Body' })
     try {
       const { data } = await api.post(
@@ -479,6 +564,8 @@ function Desktop(props) {
       setRefresh((n) => n + 1)
     } catch (err) {
       update({ controller: null, error: controller.signal.aborted ? 'Request canceled.' : message(err) })
+    } finally {
+      running.current.delete(controller)
     }
   }
   async function copy(text) {
@@ -504,21 +591,32 @@ function Desktop(props) {
       }
   }
   function activityPanel(name) {
-    setFilter('')
-    setCollapsed(panel === name && !collapsed)
-    setPanel(name)
-    if (name === 'Team members') setModal('members')
-    if (name === 'Documentation' && !doc) setDoc(tab.id || ws.nodes.find((n) => n.kind === 'request')?.id)
-    if (name !== 'Documentation' && !docDirty) setDoc(null)
+    const key = Object.keys(panels).find((k) => panels[k] === name)
+    if (key !== section && !(key === 'collections' && !section && panel === name)) {
+      navigate(basePath + '/' + key)
+    } else {
+      setFilter('')
+      setCollapsed(!collapsed)
+      if (name === 'Team members') setModal('members')
+      if (name === 'Documentation' && !doc)
+        setDocument(tab.id || ws.nodes.find((n) => n.kind === 'request')?.id)
+    }
   }
   const ctx = {
     ...props,
+    logout: confirmLogout,
     path,
     canEdit,
     change,
     tree,
     panel,
-    setPanel,
+    focusNode: (node) => {
+      if (panel !== 'Collections') navigate(basePath + '/collections', { state: { focusNode: node.id } })
+      else {
+        setCollapsed(false)
+        setFilter(node.name)
+      }
+    },
     collapsed,
     setCollapsed,
     ai,
@@ -530,6 +628,7 @@ function Desktop(props) {
     env,
     envForm,
     setEnvForm,
+    setEnvironmentDirty,
     setEnvironment,
     tabs,
     tab,
@@ -552,6 +651,7 @@ function Desktop(props) {
     navigate,
     activityPanel,
     reload,
+    reconnect: () => socket.current?.connect(),
   }
   return (
     <Forge.Provider value={{ ...ctx, docDraft, setDocDraft, filter, setFilter }}>
@@ -570,6 +670,12 @@ function Desktop(props) {
               />
             ))}
             <div className="mt-auto" />
+            <Icon
+              icon={LayoutDashboard}
+              label="Return to dashboard"
+              size={19}
+              onClick={() => navigate('/app')}
+            />
             <Icon icon={Keyboard} size={19} label="Keyboard shortcuts" onClick={() => setModal('keys')} />
             <Icon icon={Settings} size={20} label="Settings" onClick={() => setModal('settings')} />
           </nav>
@@ -608,6 +714,25 @@ function Desktop(props) {
           </button>
         </footer>
       </div>
+      {blocking.state === 'blocked' && (
+        <Modal title="Leave without saving?" close={() => blocking.reset()}>
+          <p>Unsaved edits in the view you’re leaving will be lost.</p>
+          <div className="flex justify-end gap-2 mt-4">
+            <button className="btn" onClick={() => blocking.reset()}>
+              Keep editing
+            </button>
+            <button
+              className="btn danger"
+              onClick={() => {
+                setDocDirty(false)
+                blocking.proceed()
+              }}
+            >
+              Discard and leave
+            </button>
+          </div>
+        </Modal>
+      )}
       {modal === 'search' && <Palette />}
       {modal === 'settings' && <Preferences />}
       {modal === 'members' && <Members />}
@@ -649,12 +774,13 @@ function Header() {
     online,
     navigate,
     logout,
-    discard,
     canEdit,
   } = useForge()
   return (
     <header className="topbar flex items-center">
-      <Brand />
+      <Link to="/app" title="Return to dashboard" aria-label="Dashboard">
+        <Brand />
+      </Link>
       <span className="divider" />
       <button
         className="flex items-center gap-2 workspace-name"
@@ -662,11 +788,12 @@ function Header() {
           popup(e, [
             ...list.map((w) => [
               w.id === ws.id ? ws.name : w.name,
-              () => discard(() => loadList(w.id)),
+              () => loadList(w.id),
               w.team ? Users : FolderOpen,
               w.id === ws.id,
             ]),
-            ['New workspace', () => discard(create), Plus],
+            ['Dashboard', () => navigate('/app'), LayoutDashboard],
+            ['New workspace', create, Plus],
             ['Workspace settings', () => setModal('settings'), Settings],
           ])
         }
@@ -717,10 +844,11 @@ function Header() {
           title={user.name}
           onClick={(e) =>
             popup(e, [
-              [user.name, () => setModal('settings'), User],
-              user.guest && ['Create account', () => discard(() => navigate('/register')), Plus],
-              user.guest && ['Sign in', () => discard(() => navigate('/login')), User],
-              ['Sign out', () => discard(logout), LogOut],
+              ['Account settings', () => navigate('/app/settings'), User],
+              ['Documentation', () => navigate('/docs'), BookOpen],
+              user.guest && ['Create account', () => navigate('/register'), Plus],
+              user.guest && ['Sign in', () => navigate('/login'), User],
+              ['Sign out', logout, LogOut],
             ])
           }
         >
@@ -781,24 +909,48 @@ function Tabs() {
   )
 }
 function Palette() {
-  const { ws, setModal, openTab, setPanel, setCollapsed, importCurl, setFilter } = useForge()
+  const {
+    ws,
+    list,
+    navigate,
+    setEnvForm,
+    setModal,
+    openTab,
+    focusNode,
+    importCurl,
+    setDoc,
+    discard,
+    docDirty,
+    setDocDirty,
+  } = useForge()
   const [query, setQuery] = useState('')
   const [index, setIndex] = useState(0)
   const items = [
     { name: 'New request', run: () => openTab() },
     { name: 'Import cURL', run: importCurl },
+    { name: 'Account settings', run: () => navigate('/app/settings') },
+    { name: 'Workspace dashboard', run: () => navigate('/app') },
+    { name: 'Product documentation', run: () => navigate('/docs') },
+    ...list.map((w) => ({ name: 'Workspace · ' + w.name, run: () => navigate('/app/workspace/' + w.id) })),
+    ...ws.environments.map((e) => ({ name: 'Environment · ' + e.name, run: () => setEnvForm(e) })),
     ...ws.nodes,
+    ...ws.nodes
+      .filter((n) => n.config)
+      .map((n) => ({
+        name: 'Documentation · ' + n.name,
+        run: () =>
+          discard(() => {
+            setDocDirty(false)
+            setDoc(n.id)
+          }, docDirty),
+      })),
   ].filter((n) => (n.name + ' ' + (n.config?.url || '')).toLowerCase().includes(query.toLowerCase()))
   function select(n) {
     if (!n) return
     setModal('')
     if (n.run) n.run()
     else if (n.config) openTab(n)
-    else {
-      setPanel('Collections')
-      setCollapsed(false)
-      setFilter(n.name)
-    }
+    else focusNode(n)
   }
   return (
     <Modal title="Search workspace" close={() => setModal('')}>
@@ -806,15 +958,17 @@ function Palette() {
         autoFocus
         className="w-full"
         aria-label="Search workspace"
-        placeholder="Find requests, folders or commands…"
+        placeholder="Search requests, workspaces, environments, docs or settings…"
         value={query}
         onChange={(e) => {
           setQuery(e.target.value)
           setIndex(0)
         }}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') select(items[index])
-          else if (e.key.startsWith('Arrow')) {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            if (!e.repeat) select(items[index])
+          } else if (e.key.startsWith('Arrow')) {
             e.preventDefault()
             const i = Math.max(0, Math.min(items.length - 1, index + (e.key === 'ArrowDown' ? 1 : -1)))
             setIndex(i)
@@ -826,7 +980,7 @@ function Palette() {
         {items.map((n, i) => (
           <button
             id={'result' + i}
-            key={n.id || n.name}
+            key={n.id || i}
             className={i === index ? 'selected' : ''}
             onClick={() => select(n)}
           >

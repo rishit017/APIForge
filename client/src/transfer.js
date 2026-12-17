@@ -17,6 +17,10 @@ function auth(raw) {
   if (!['bearer', 'apikey', 'basic'].includes(type)) return { type: 'none' }
   return { type, ...Object.fromEntries(pairs(raw[type]).map((p) => [p.key, p.value])) }
 }
+export async function readCollection(file) {
+  if (file.size > 5000000) throw Error('Import files under 5 MB.')
+  return importPostman(JSON.parse(await file.text()))
+}
 export function importPostman(json) {
   if (!json.info?.name || !Array.isArray(json.item)) throw Error('Select a Postman Collection v2.1 file.')
   const entries = []

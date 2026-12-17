@@ -75,11 +75,13 @@ export function Modal({ title, close, children, wide }) {
   useEffect(() => {
     const dialog = ref.current
     dialog.showModal()
+    dialog.querySelector('input:not([readonly]):not([type="hidden"]):not(:disabled), textarea:not([readonly])')?.focus()
     return () => dialog.close()
   }, [])
   return (
     <dialog
       ref={ref}
+      aria-label={title}
       onCancel={(e) => {
         e.preventDefault()
         close()

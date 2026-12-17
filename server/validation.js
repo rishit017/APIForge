@@ -29,7 +29,7 @@ function pairs(rows, files = false) {
   })
 }
 export function config(value) {
-  check(value && typeof value === 'object', 'A request configuration is required.')
+  check(value && typeof value === 'object' && !Array.isArray(value), 'A request configuration is required.')
   const r = draft(value)
   check(
     methods.includes(r.method) && bodyTypes.includes(r.bodyType) && authTypes.includes(r.auth?.type),
@@ -87,15 +87,42 @@ export function resolveRequest(request, workspace, environmentId, member) {
   )
 }
 // Retain symbolic values and numeric pagination. Other values are omitted.
+export function requestSecrets(r) {
+  const rawQuery = new URLSearchParams(r.url.split('?')[1]?.split('#')[0])
+  const credentials = [
+    ...r.headers,
+    ...r.params,
+    ...r.fields,
+    ...Array.from(rawQuery, ([key, value]) => ({ key, value })),
+  ]
+    .filter((x) => !x.file && sensitiveName.test(x.key))
+    .map((x) => x.value)
+  return new Set(
+    [
+      r.auth.username,
+      r.auth.token,
+      r.auth.password,
+      r.auth.value,
+      ...credentials,
+      ...credentials.map((v) => v.replace(/^(?:Bearer|Basic)\s+/i, '')),
+    ].filter((value) => value && !/^{{\s*[\w.-]+\s*}}$/.test(value)),
+  )
+}
+
 export function historyRequest(r) {
+  const secrets = requestSecrets(r)
+  const redact = (text) => {
+    for (const secret of secrets) text = text.replaceAll(secret, '\0')
+    return text.replace(/\0|(?:Bearer\s+|Basic\s+|sk-)[\w.+/=-]+/gi, '[redacted]')
+  }
   const clean = (rows) =>
     rows
-      .filter((x) => !x.file && !sensitiveName.test(x.key))
+      .filter((x) => !x.file && !sensitiveName.test(x.key) && !secrets.has(x.key))
       .map((x) => ({
         key: x.key,
         value:
           /^{{[\w.-]+}}$/.test(x.value) ||
-          (/^_?(page|limit|offset|size)$/i.test(x.key) && /^\d{1,7}$/.test(x.value))
+          (!secrets.has(x.value) && /^_?(page|limit|offset|size)$/i.test(x.key) && /^\d{1,7}$/.test(x.value))
             ? x.value
             : '',
         enabled: x.enabled,
@@ -103,8 +130,8 @@ export function historyRequest(r) {
       }))
   return draft({
     method: r.method,
-    name: r.name,
-    url: safeEndpoint(r.url),
+    name: redact(r.name),
+    url: redact(safeEndpoint(r.url)),
     params: clean(r.params),
     headers: clean(r.headers),
     timeout: r.timeout,
@@ -120,6 +147,9 @@ export function safeEndpoint(raw) {
     origin +
     path
       .replace(/\/(?:[A-Za-z0-9._~%+=-]{24,}|[^/]*@[^/]*)(?=\/|$)/g, '/[redacted]')
-      .replace(/(\/(?:token|key|password|secret|apikey|signature)\/)[^/]+/gi, '$1[redacted]')
+      .replace(
+        /(\/(?:(?:access[-_]?|refresh[-_]?)?token|key|password|secret|api[-_]?key|signature|authorization)\/)[^/]+/gi,
+        '$1[redacted]',
+      )
   )
 }

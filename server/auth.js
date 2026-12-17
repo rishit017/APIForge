@@ -3,7 +3,7 @@ import jwt from 'jsonwebtoken'
 import bcrypt from 'bcrypt'
 import { randomUUID } from 'node:crypto'
 import { User } from './database.js'
-import { development, production, check, jwtKey, nameOf } from './config.js'
+import { development, production, check, jwtKey, nameOf, aiProvider } from './config.js'
 import { createWorkspace } from './library.js'
 
 export const session = 'forge_session'
@@ -13,7 +13,8 @@ export const profile = (u) => ({
   name: u.name,
   email: u.guest ? '' : u.email,
   guest: !!u.guest,
-  ai: !!process.env.OPENAI_API_KEY,
+  ai: !!(aiProvider().key && aiProvider().model),
+  provider: aiProvider().name,
 })
 const emailOf = (value) => {
   const email = typeof value === 'string' ? value.trim().toLowerCase() : ''
@@ -91,7 +92,8 @@ export function authRouter(io) {
     const user = guest?.guest ? Object.assign(guest, data) : new User(data)
     if (user === guest) user.sessionVersion++
     await user.save()
-    if (user.sessionVersion === 0) await createWorkspace(user, 'Personal Workspace', false, true)
+    if (user === guest) io.in('user:' + user.id).disconnectSockets()
+    else await createWorkspace(user, 'Personal Workspace', false, true)
     issue(res, user)
   })
   router.post('/login', gate, async (req, res) => {
@@ -115,19 +117,23 @@ export function authRouter(io) {
   router.patch('/me', authenticated, gate, async (req, res) => {
     const user = req.user
     user.name = nameOf(req.body.name)
-    if (req.body.password) {
+    const email = req.body.email === undefined ? user.email : emailOf(req.body.email)
+    const rotate = email !== user.email || !!req.body.password
+    if (rotate) {
       check(
         !user.guest &&
           typeof req.body.current === 'string' &&
+          Buffer.byteLength(req.body.current) <= 72 &&
           (await bcrypt.compare(req.body.current, user.hash)),
         'Current password is incorrect.',
         403,
       )
-      user.hash = await hash(req.body.password)
+      user.email = email
+      if (req.body.password) user.hash = await hash(req.body.password)
       user.sessionVersion++
     }
     await user.save()
-    if (req.body.password) io.in('user:' + user.id).disconnectSockets()
+    if (rotate) io.in('user:' + user.id).disconnectSockets()
     issue(res, user)
   })
   return router
